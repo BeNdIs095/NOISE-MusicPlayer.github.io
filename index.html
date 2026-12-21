@@ -279,6 +279,9 @@ button,[role="button"]{-webkit-tap-highlight-color:transparent}
 .ctrl-glow{position:absolute;inset:0;border-radius:50%;pointer-events:none;z-index:0;opacity:0;transform:scale(1);box-shadow:0 6px 22px rgba(var(--accent-rgb),.42),0 0 0 0 rgba(var(--accent-rgb),.34)}
 body.playing .ctrl-glow{animation:ctrlGlow 2.6s ease-in-out infinite}
 @keyframes ctrlGlow{0%,100%{opacity:.42;transform:scale(1)}50%{opacity:1;transform:scale(1.18)}}
+/* Loading state while a track is being probed / fetched (iOS relay blobs): the play glyph becomes a spinner. */
+body.track-loading #playIcon,body.track-loading #npPlayIcon,body.track-loading #fsPlayIcon,body.track-loading #playAlbumIcon{animation:spin .9s linear infinite}
+body.track-loading .track.playing .track-number .eq i{animation-play-state:paused}
 /* Now Playing sheet controls share the desktop halo-ring / bass-ring motion. */
 .np-ctrl{position:relative}
 .np-ctrl svg{position:relative;z-index:1}
@@ -641,7 +644,7 @@ html.low-power .toast{
 body.fs-open{overflow:hidden}
 body.fs-open .toast{z-index:80}
 #albumCover:focus-visible{outline:2px solid var(--accent);outline-offset:5px}
-@media(prefers-reduced-motion:reduce){.fs-bg{animation:none}.fs-view{transition:none}.fs-glare,.cover-glare{transition:none}}
+@media(prefers-reduced-motion:reduce){.fs-bg{animation:none}.fs-view{transition:none}.fs-glare,.cover-glare{transition:none}body.track-loading #playIcon,body.track-loading #npPlayIcon,body.track-loading #fsPlayIcon,body.track-loading #playAlbumIcon{animation-duration:1.8s}}
 @media(max-height:640px){
  .fs-art{width:min(36vh,360px,100%)}
  .fs-wave{height:64px}
@@ -701,7 +704,7 @@ body.fs-open .toast{z-index:80}
     <h1 class="album-title" id="albumTitle">ЮРА, СЫН АНДЕЗИТА</h1>
     <p class="album-meta"><strong id="performer">Suno AI</strong> · автор: <strong>BeNdIs095</strong><br><span id="trackCount">5 треков</span></p>
     <div class="hero-actions">
-     <button class="play-album" id="playAlbum" data-glass="button"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>Слушать альбом</button>
+     <button class="play-album" id="playAlbum" data-glass="button"><svg id="playAlbumIcon" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg><span id="playAlbumLabel">Слушать альбом</span></button>
     </div>
    </div>
   </section>
@@ -793,7 +796,7 @@ body.fs-open .toast{z-index:80}
    </div>
   </section>
  </div>
- <div class="fs-foot">Space — пауза · ←/→ — 5 секунд · Shift+←/→ — трек · M — звук · F / Esc — закрыть</div>
+ <div class="fs-foot">Space — пауза · ←/→ — 5 секунд · Shift+←/→ — трек · −/+ — громкость · M — звук · F / Esc — закрыть</div>
 </div>
 <div class="sr-only" id="srStatus" aria-live="polite"></div>
 <audio id="audio" preload="metadata"></audio>
@@ -969,23 +972,42 @@ const $=s=>document.querySelector(s);
 const $$=s=>[...document.querySelectorAll(s)];
 const ICON_PLAY='<path d="M8 5v14l11-7z"/>';
 const ICON_PAUSE='<path d="M6 5h4v14H6zM14 5h4v14h-4z"/>';
+const ICON_LOADING='<path d="M12 3.2a8.8 8.8 0 1 0 8.8 8.8" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>';
 const ICON_VOL_ON='<path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/>';
 const ICON_VOL_OFF='<path d="M11 5 6 9H2v6h4l5 4z"/><path d="m16 9.5 5 5m0-5-5 5"/>';
 const volSvg=paths=>`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`;
 
-/* ---- Two audio decks (plain + CORS) so tracks can crossfade; the CORS decks feed Web Audio when the host allows it ---- */
+/* ---- Audio decks: plain + CORS pairs; CORS decks feed Web Audio when the host allows it.
+   Desktop: CORS decks also drive the real-time spectrum. iOS: HTMLMediaElement.volume is read-only there, so
+   playback runs through a Web Audio gain (volume + real equal-power crossfade), while the visualiser stays
+   procedural. With audioSession "playback" the context keeps playing on the lock screen (WebKit bug 261554,
+   fixed in Safari 17.4+); resumeAudioCtx() re-arms it after calls/interruptions and on the next tap. ---- */
 const AudioCtx=window.AudioContext||window.webkitAudioContext;
+const IS_IOS=(()=>{try{const ua=navigator.userAgent||"";return /iPad|iPhone|iPod/.test(ua)||(navigator.platform==="MacIntel"&&(navigator.maxTouchPoints||0)>1)}catch(e){return false}})();
+function armAudioSession(){
+ /* Safari 16.4+: "playback" keeps <audio> and Web Audio going in the background and through the silent switch. */
+ try{const s=navigator.audioSession;if(s&&s.type!=="playback")s.type="playback"}catch(e){}
+}
 const XFADE_MS=900,XFADE_LEAD=1.1;
 const plainAudio=$("#audio");
 const plainAlt=new Audio();
 let audio=plainAudio,audioCors=false;
 const corsHosts=new Map(),corsProbes=new Map(),corsDecks=new Map();
 let corsAudio=null,corsAlt=null,corsSource=null;
-let masterVolume=.75,masterMuted=false;
+let masterVolume=.75,masterMuted=false,volumeSaveTimer=0,iosVolumeHinted=false;
 const deckFade=new WeakMap(),fades=new Map();
 let fadeRaf=0,xfadeInEl=null,autoAdvanceEl=null;
 let pendingSrc="",resumeAt=0,wantPlay=false,playSeq=0;
 let audioCtx=null,analyser=null,masterGain=null,freqData=null,graphReady=false;
+/* iOS relay blobs: sources without CORS+Range (archive.org/download) are fetched once through archive.org/cors/
+   into a Blob — that restores seeking, a real MIME type and a Web Audio-routable (volume-controllable) URL. */
+const iosBlobCache=new Map(),iosBlobPending=new Map();
+let iosBlobActiveSrc="",pendingLoad=null,trackGen=0,iosPrefetchTimer=0;
+/* iOS unlock: a tiny silent WAV played inside a tap unlocks each deck, so later async play() calls
+   (host probe, relayed Blob) are allowed by the autoplay policy. */
+const SILENT_WAV="data:audio/wav;base64,UklGRuwAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+const unlockedDecks=new WeakSet(),unlockState=new WeakMap(),unlockQuiet=new WeakSet();
+let unlockSeq=0,lastGestureAt=-1e9;
 
 let albumIndex=0,loadedAlbumIndex=-1,currentIndex=-1,isPlaying=false,toastTimer,accentUrl="",accentToken=0;
 const durationCache=new Map(),durationPending=new Map();
@@ -1119,21 +1141,34 @@ function makeCorsDeck(second){
  if(second)corsAlt=el;else corsAudio=el;
  return el;
 }
+function resumeAudioCtx(){
+ if(!audioCtx||audioCtx.state==="running"||audioCtx.state==="closed")return;
+ try{const p=audioCtx.resume();p&&p.catch&&p.catch(()=>{})}catch(e){}
+}
 function ensureGraph(el){
  if(!AudioCtx||!el)return false;
  try{
+  armAudioSession();
   if(!audioCtx){
-   audioCtx=new AudioCtx();
-   analyser=audioCtx.createAnalyser();
-   analyser.fftSize=lowPower?1024:2048;analyser.smoothingTimeConstant=.78;analyser.minDecibels=-84;analyser.maxDecibels=-20;
-   freqData=new Uint8Array(analyser.frequencyBinCount);
+   try{audioCtx=IS_IOS?new AudioCtx({latencyHint:"playback"}):new AudioCtx()}catch(e){audioCtx=new AudioCtx()}
+   /* Calls/Siri/route changes can leave WebKit's context "interrupted": try to pick playback back up. */
+   try{audioCtx.addEventListener("statechange",()=>{if(wantPlay)resumeAudioCtx()})}catch(e){}
    masterGain=audioCtx.createGain();
-   masterGain.gain.value=masterMuted?0:masterVolume;
-   masterGain.connect(analyser);analyser.connect(audioCtx.destination);
+   masterGain.gain.value=masterMuted?0:clamp01(masterVolume);
+   if(IS_IOS){
+    /* Phones: gain only — no analyser (the visualiser stays procedural), the lightest way to get real volume. */
+    masterGain.connect(audioCtx.destination);
+   }else{
+    analyser=audioCtx.createAnalyser();
+    analyser.fftSize=lowPower?1024:2048;analyser.smoothingTimeConstant=.78;analyser.minDecibels=-84;analyser.maxDecibels=-20;
+    freqData=new Uint8Array(analyser.frequencyBinCount);
+    masterGain.connect(analyser);analyser.connect(audioCtx.destination);
+   }
   }
   if(!corsDecks.has(el)){
    const source=audioCtx.createMediaElementSource(el);
    const gain=audioCtx.createGain();
+   gain.gain.value=clamp01(deckFade.has(el)?deckFade.get(el):1);
    source.connect(gain);gain.connect(masterGain);
    corsDecks.set(el,{source,gain});
    if(!corsSource)corsSource=source;
@@ -1152,6 +1187,18 @@ function corsDeckFor(avoid){
  return null;
 }
 function plainDeckFor(avoid){return plainAudio!==avoid?plainAudio:plainAlt}
+function pickCorsDeck(avoid){
+ if(audioCors&&audio!==avoid&&ensureGraph(audio))return audio;
+ return corsDeckFor(avoid);
+}
+function pickPlainDeck(avoid){
+ if(!audioCors&&audio!==avoid)return audio;
+ return plainDeckFor(avoid);
+}
+function adoptDeck(next){
+ if(next!==audio){audio=next;audioCors=isCorsDeck(next);deckFade.set(next,1);applyDeckGain(next)}
+ return audio;
+}
 function applyDeckGain(el){
  if(!el)return;
  const f=deckFade.has(el)?deckFade.get(el):1;
@@ -1160,7 +1207,7 @@ function applyDeckGain(el){
   if(deck)try{deck.gain.gain.value=clamp01(f)}catch(e){}
   try{el.volume=1;el.muted=false}catch(e){}
  }else{
-  try{el.volume=clamp01(masterVolume*f);el.muted=masterMuted}catch(e){}
+  try{el.volume=clamp01(masterVolume*f);el.muted=masterMuted||masterVolume<=.001}catch(e){}
  }
 }
 function applyMasterGain(){if(masterGain)try{masterGain.gain.value=masterMuted?0:clamp01(masterVolume)}catch(e){}}
@@ -1169,20 +1216,143 @@ function chooseAudioFor(url,avoid){
  const key=hostKey(url);
  let wantCors=!!AudioCtx&&corsHosts.get(key)===true,next=null;
  if(wantCors){
-  if(audioCors&&audio!==avoid&&ensureGraph(audio))next=audio;
-  else next=corsDeckFor(avoid);
+  next=pickCorsDeck(avoid);
   if(!next)corsHosts.set(key,false);
  }
- if(!next){
-  if(!audioCors&&audio!==avoid)next=audio;
-  else next=plainDeckFor(avoid);
- }
- if(next!==audio){
-  audio=next;audioCors=isCorsDeck(next);
-  deckFade.set(next,1);applyDeckGain(next);
- }
- return audio;
+ if(!next)next=pickPlainDeck(avoid);
+ return adoptDeck(next);
 }
+/* ===== iOS: CORS probe → direct CORS deck / archive.org /cors/ blob relay / plain fallback ===== */
+function iosCorsUrl(url){
+ if(!IS_IOS)return "";
+ try{
+  const u=new URL(url,location.href);
+  if(!/^https?:$/.test(u.protocol))return "";
+  /* archive.org/cors/ echoes CORS headers but ignores Range, so these files are downloaded once into a Blob. */
+  if(/(^|\.)archive\.org$/i.test(u.hostname)&&/^\/(download|serve)\//.test(u.pathname)){
+   u.pathname=u.pathname.replace(/^\/(download|serve)\//,"/cors/");
+   return u.toString();
+  }
+  return "";
+ }catch(e){return ""}
+}
+function audioMime(url){
+ const m=/\.([a-z0-9]+)(?:$|[?#])/i.exec(String(url||""));
+ return ({mp3:"audio/mpeg",m4a:"audio/mp4",mp4:"audio/mp4",aac:"audio/aac",ogg:"audio/ogg",oga:"audio/ogg",opus:"audio/ogg",wav:"audio/wav",flac:"audio/flac",webm:"audio/webm"})[(m&&m[1].toLowerCase())||""]||"audio/mpeg";
+}
+function iosBlobInUse(url){
+ for(const el of [plainAudio,plainAlt,corsAudio,corsAlt])if(el&&el.src===url)return true;
+ return false;
+}
+function trimIosBlobCache(){
+ while(iosBlobCache.size>6){
+  let victim="";
+  for(const key of iosBlobCache.keys()){
+   if(key!==iosBlobActiveSrc&&!iosBlobInUse(iosBlobCache.get(key))){victim=key;break}
+  }
+  if(!victim)break;
+  const url=iosBlobCache.get(victim);iosBlobCache.delete(victim);
+  try{URL.revokeObjectURL(url)}catch(e){}
+ }
+}
+function fetchIosBlob(src){
+ if(iosBlobCache.has(src)){
+  const url=iosBlobCache.get(src);iosBlobCache.delete(src);iosBlobCache.set(src,url); /* refresh LRU order */
+  return Promise.resolve(url);
+ }
+ if(iosBlobPending.has(src))return iosBlobPending.get(src);
+ const relay=iosCorsUrl(src);
+ if(!relay)return Promise.reject(new Error("no cors relay"));
+ const p=(async()=>{
+  /* archive.org can stall on a bad route: give the relay a deadline, then the plain-deck fallback takes over. */
+  const ctl=typeof AbortController!=="undefined"?new AbortController():null;
+  const deadline=ctl?setTimeout(()=>{try{ctl.abort()}catch(e){}},25000):0;
+  try{
+   const res=await fetch(relay,{mode:"cors",credentials:"omit",signal:ctl?ctl.signal:undefined});
+   if(!res.ok)throw new Error("relay http "+res.status);
+   const buf=await res.arrayBuffer();
+   if(!buf||buf.byteLength<512)throw new Error("relay empty");
+   const url=URL.createObjectURL(new Blob([buf],{type:audioMime(src)}));
+   iosBlobCache.set(src,url);trimIosBlobCache();
+   return url;
+  }finally{clearTimeout(deadline)}
+ })();
+ iosBlobPending.set(src,p);
+ const clear=()=>{if(iosBlobPending.get(src)===p)iosBlobPending.delete(src)};
+ p.then(clear,clear);
+ return p;
+}
+function iosSourcePlan(src,cachedOnly){
+ if(!IS_IOS)return null;
+ const state=corsHosts.get(hostKey(src));
+ const pick=ok=>ok?{kind:"cors"}:(iosCorsUrl(src)?{kind:"blob"}:{kind:"plain"});
+ if(state!==undefined)return pick(state===true);
+ if(cachedOnly)return null;
+ return probeCors(src).then(ok=>pick(ok),()=>pick(false));
+}
+function scheduleIosPrefetch(src){
+ if(!IS_IOS||iosPrefetchTimer)return;
+ iosPrefetchTimer=setTimeout(()=>{
+  iosPrefetchTimer=0;
+  if(currentTrack()?.src!==src)return;
+  const album=loadedAlbum();if(!album)return;
+  const idx=album.tracks.findIndex(t=>t.src===src);if(idx<0)return;
+  for(let step=1;step<album.tracks.length;step++){
+   const t=album.tracks[(idx+step)%album.tracks.length];
+   if(!t.src)continue;
+   if(!iosCorsUrl(t.src))return;
+   if(iosBlobCache.has(t.src)||iosBlobPending.has(t.src))return;
+   const c=navigator.connection;
+   if(c&&(c.saveData||/^(slow-2g|2g)$/.test(c.effectiveType||"")))return;
+   fetchIosBlob(t.src).then(()=>trimIosBlobCache()).catch(()=>{});
+   return;
+  }
+ },1400);
+}
+/* ===== iOS gesture arming: unlock decks + start the Web Audio graph inside the first tap ===== */
+function unlockingDeck(el){return unlockState.has(el)||el.getAttribute("src")===SILENT_WAV}
+/* Silent-WAV events can be delivered after the WAV src is gone (real browsers queue play/pause as tasks),
+   so remember decks that just finished an unlock and ignore their stray events until the next real source. */
+function unlockEvents(el){return unlockingDeck(el)||unlockQuiet.has(el)}
+function finishUnlock(el,st,ok){
+ if(unlockState.get(el)!==st)return;
+ try{el.pause()}catch(e){} /* the pause/play events fired here are ignored via unlockEvents() */
+ unlockState.delete(el);unlockQuiet.add(el);
+ try{el.removeAttribute("src");el.load()}catch(e){}
+ applyDeckGain(el);
+ if(ok)unlockedDecks.add(el);
+}
+function unlockDeck(el){
+ if(!IS_IOS||!el||unlockedDecks.has(el)||!el.paused||el.getAttribute("src"))return;
+ const st={id:++unlockSeq};
+ unlockState.set(el,st);unlockQuiet.delete(el);
+ try{
+  /* The WAV is pure silence, so it can play unmuted even when the page is muted: WebKit only counts an
+     unmuted play() started inside the gesture as an unlock, so force muted off for the moment. */
+  try{el.muted=false}catch(e){}
+  el.src=SILENT_WAV;
+  const p=el.play();
+  if(p&&p.then)p.then(()=>finishUnlock(el,st,true),()=>finishUnlock(el,st,false));
+  else finishUnlock(el,st,true);
+ }catch(e){finishUnlock(el,st,false)}
+}
+function cancelUnlock(el){
+ unlockQuiet.delete(el);
+ const st=unlockState.get(el);
+ if(!st)return;
+ unlockState.delete(el);unlockedDecks.add(el);
+}
+function primeIosAudio(){
+ if(!IS_IOS)return;
+ armAudioSession();
+ try{
+  const a=makeCorsDeck(false),b=makeCorsDeck(true);
+  for(const el of [plainAudio,plainAlt,a,b])unlockDeck(el);
+  /* WebKit only lets an AudioContext start (or resume) from a tap: build the graph now, not after the fetch. */
+  if(AudioCtx){ensureGraph(a);ensureGraph(b);resumeAudioCtx()}
+ }catch(e){}
+}
+function inGestureWindow(){return performance.now()-lastGestureAt<1500}
 function stopDeck(el){
  if(!el||el===audio)return;
  stopDeckForce(el);
@@ -1199,8 +1369,13 @@ function startCrossfade(el){
  if(xfadeInEl!==el)return;
  const out=xfadeOutEl,ms=xfadeMs||XFADE_MS;
  xfadeInEl=null;xfadeOutEl=null;
- fadeDeck(el,1,ms,null,"in");
- if(out&&out!==el)fadeDeck(out,0,ms,()=>{if(out!==audio)stopDeckForce(out)},"out");
+ /* iOS ignores HTMLMediaElement.volume, so only Web Audio-routed decks can fade there. A plain deck on iOS
+    cannot be turned down: stop the outgoing one as soon as the incoming one is audible (no double audio). */
+ const plainIn=IS_IOS&&!isCorsDeck(el),plainOut=IS_IOS&&!!out&&!isCorsDeck(out);
+ const outMs=plainOut?Math.min(ms,90):ms;
+ if(plainIn){deckFade.set(el,1);applyDeckGain(el)}
+ else fadeDeck(el,1,ms,null,"in");
+ if(out&&out!==el)fadeDeck(out,0,outMs,()=>{if(out!==audio)stopDeckForce(out)},"out");
 }
 function cancelCrossfade(){
  xfadeInEl=null;xfadeOutEl=null;
@@ -1229,6 +1404,12 @@ function fadeTick(now){
 }
 function fadeDeck(el,to,dur,done,curve){
  if(!el)return;
+ if(document.hidden){
+  /* rAF is paused in hidden tabs and backgrounded phones, so a queued fade would never tick: commit it now. */
+  deckFade.set(el,to);applyDeckGain(el);
+  if(done)try{done()}catch(e){}
+  return;
+ }
  const from=deckFade.has(el)?deckFade.get(el):1;
  fades.set(el,{from,to,start:performance.now(),dur:Math.max(60,dur||XFADE_MS),done,curve});
  if(!fadeRaf)fadeRaf=requestAnimationFrame(fadeTick);
@@ -1241,18 +1422,21 @@ function settleFades(){
  fades.clear();
  if(fadeRaf){cancelAnimationFrame(fadeRaf);fadeRaf=0}
 }
-document.addEventListener("visibilitychange",()=>{if(document.hidden)settleFades()});
+document.addEventListener("visibilitychange",()=>{
+ if(document.hidden){settleFades();return}
+ if(wantPlay)resumeAudioCtx();
+});
 function bindAudioEvents(el){
  const mine=()=>el===audio;
- el.addEventListener("play",()=>{if(!mine())return;isPlaying=true;setPlayingUI();updatePositionState(true)});
- el.addEventListener("playing",()=>{if(!mine())return;isPlaying=true;setPlayingUI();if(xfadeInEl===el)startCrossfade(el)});
- el.addEventListener("pause",()=>{if(!mine()||el.ended)return;isPlaying=false;wantPlay=false;setPlayingUI()});
- el.addEventListener("timeupdate",()=>{if(!mine())return;onTimeUpdate()});
- el.addEventListener("durationchange",()=>{if(mine())onTimeUpdate()});
- el.addEventListener("loadedmetadata",()=>{if(mine())onLoadedMetadata()});
- el.addEventListener("seeked",()=>{if(mine())updatePositionState(true)});
- el.addEventListener("ended",()=>{if(!mine())return;autoAdvanceEl=null;isPlaying=false;stepTrack(1,loadedAlbumIndex,{crossfade:false})});
- el.addEventListener("error",()=>{if(mine())onAudioError()});
+ el.addEventListener("play",()=>{if(!mine()||unlockEvents(el))return;isPlaying=true;armAudioSession();registerMediaSessionHandlers();setPlayingUI();updatePositionState(true)});
+ el.addEventListener("playing",()=>{if(!mine()||unlockEvents(el))return;isPlaying=true;armAudioSession();registerMediaSessionHandlers();setPlayingUI();if(xfadeInEl===el)startCrossfade(el)});
+ el.addEventListener("pause",()=>{if(!mine()||unlockEvents(el)||el.ended||!el.paused)return;isPlaying=false;wantPlay=false;setPlayingUI()});
+ el.addEventListener("timeupdate",()=>{if(!mine()||unlockEvents(el)||pendingLoad)return;onTimeUpdate()});
+ el.addEventListener("durationchange",()=>{if(!mine()||unlockEvents(el)||pendingLoad)return;onTimeUpdate()});
+ el.addEventListener("loadedmetadata",()=>{if(!mine()||unlockEvents(el))return;onLoadedMetadata()});
+ el.addEventListener("seeked",()=>{if(!mine()||unlockEvents(el))return;updatePositionState(true)});
+ el.addEventListener("ended",()=>{if(!mine()||unlockEvents(el)||pendingLoad)return;autoAdvanceEl=null;isPlaying=false;stepTrack(1,loadedAlbumIndex,{crossfade:false,autoplay:true})});
+ el.addEventListener("error",()=>{if(!mine()||unlockEvents(el))return;onAudioError()});
 }
 function onAudioError(){
  const src=pendingSrc||audio.currentSrc||audio.src;
@@ -1270,8 +1454,9 @@ function onAudioError(){
   return;
  }
  isPlaying=false;wantPlay=false;playSeq++;xfadeInEl=null;xfadeOutEl=null;settleFades();
- stopOtherDecks(audio);pauseFxLoop();setPlayingUI();
- if(audio.error||pendingSrc)notify("Не удалось воспроизвести аудио");
+ pendingSrc="";resumeAt=0;
+ stopOtherDecks(audio);pauseFxLoop();setPlayingUI();clearPositionState();
+ if(audio.error||src)notify("Не удалось воспроизвести аудио");
 }
 function onLoadedMetadata(){
  const src=pendingSrc||audio.currentSrc||audio.src;
@@ -1281,7 +1466,7 @@ function onLoadedMetadata(){
 }
 function onTimeUpdate(){maybeAutoCrossfade();syncProgress();updatePositionState(false)}
 function maybeAutoCrossfade(){
- if(!isPlaying||!audio||audio.ended)return;
+ if(pendingLoad||!isPlaying||!audio||audio.ended)return;
  if(autoAdvanceEl===audio)return;
  const d=audio.duration;
  if(!Number.isFinite(d)||d<=XFADE_LEAD+.3)return;
@@ -1519,7 +1704,7 @@ function fxTick(ts){
 }
 function ensureFxLoop(){
  if(!fxCtx||reduceMotion||document.hidden)return;
- fxMode=isPlaying&&audioCors&&graphReady?"real":"proc";
+ fxMode=isPlaying&&audioCors&&graphReady&&!IS_IOS?"real":"proc";
  if(!fxRunning){fxRunning=true;fxLast=performance.now();fxRaf=requestAnimationFrame(fxTick)}
 }
 function pauseFxLoop(){if(fxRaf)cancelAnimationFrame(fxRaf);fxRaf=0;fxRunning=false}
@@ -1608,14 +1793,40 @@ function setVolumeFrom(el){
  masterMuted=false;
  masterVolume=v;
  applyMasterGain();applyAllDecks();
- syncVolume(el);
+ syncVolume(el);saveAudioPrefs();
+ iosVolumeHint(v);
 }
 function toggleMute(){
  const goingMute=!(masterMuted||masterVolume<=.001);
  masterMuted=goingMute;
  if(!goingMute&&masterVolume<=.001)masterVolume=.6;
- applyMasterGain();applyAllDecks();syncVolume();
+ applyMasterGain();applyAllDecks();syncVolume();saveAudioPrefs();
  notify(goingMute?"Звук выключен":"Звук включён");
+}
+function nudgeVolume(delta){
+ masterVolume=clamp01(Math.round((masterVolume+delta)*100)/100);
+ if(delta>0)masterMuted=false;
+ applyMasterGain();applyAllDecks();syncVolume();saveAudioPrefs();
+ notify(masterMuted?"Звук выключен":`Громкость ${Math.round(masterVolume*100)}%`);
+}
+function saveAudioPrefs(){
+ try{clearTimeout(volumeSaveTimer);volumeSaveTimer=setTimeout(()=>{try{localStorage.setItem("noise.audio",JSON.stringify({v:masterVolume,muted:masterMuted,album:albumIndex}))}catch(e){}},120)}catch(e){}
+}
+function loadAudioPrefs(){
+ try{
+  const o=JSON.parse(localStorage.getItem("noise.audio")||"null");
+  if(!o||typeof o!=="object")return;
+  if(typeof o.v==="number"&&Number.isFinite(o.v))masterVolume=clamp01(o.v);
+  if(typeof o.muted==="boolean")masterMuted=o.muted;
+  if((o.album===0||o.album===1)&&ALBUMS[o.album])albumIndex=o.album;
+ }catch(e){}
+}
+/* On iOS a deck without Web Audio routing ignores JS volume; say so once instead of silently doing nothing. */
+function iosVolumeHint(v){
+ if(!IS_IOS||iosVolumeHinted||loadedAlbumIndex<0||!isPlaying||audioCors)return;
+ if(v<=.001||Math.abs(v-1)<=.001)return;
+ iosVolumeHinted=true;
+ notify("Громкость этого источника — кнопками iPhone");
 }
 
 /* ===== Mobile Now Playing sheet ===== */
@@ -1695,7 +1906,7 @@ if(coverEl){
 }
 if($("#npClose"))$("#npClose").addEventListener("click",closeSheet);
 if($("#npPlay"))$("#npPlay").addEventListener("click",togglePlay);
-if($("#npPrev"))$("#npPrev").addEventListener("click",()=>restartOrStep(-1,false));
+if($("#npPrev"))$("#npPrev").addEventListener("click",()=>restartOrStep(-1));
 if($("#npNext"))$("#npNext").addEventListener("click",()=>stepTrack(1));
 if($("#npSheet"))(function initSheetGestures(){
  const np=document.querySelector(".now-playing");
@@ -1751,22 +1962,70 @@ if($("#npSheet"))(function initSheetGestures(){
 })();
 
 /* ===== Media Session API + keyboard shortcuts ===== */
+/* iOS lock-screen artwork: WebKit only looks at the first artwork entry (bug 265824) while Chrome/Android pick
+   by `sizes`, so the list runs largest → smallest with real sizes and MIME types. The SVG placeholder is redrawn
+   to PNG on a canvas because system UIs do not reliably decode SVG artwork. */
+let placeholderArtCache=null;
+function drawPlaceholderArt(size){
+ const c=document.createElement("canvas");c.width=c.height=size;
+ const ctx=c.getContext("2d");if(!ctx)return "";
+ const k=size/800;ctx.scale(k,k);
+ const g=ctx.createLinearGradient(0,0,800,800);g.addColorStop(0,"#343447");g.addColorStop(.48,"#171720");g.addColorStop(1,"#09090e");
+ ctx.fillStyle=g;ctx.fillRect(0,0,800,800);
+ const rg=ctx.createRadialGradient(570,210,0,570,210,330);rg.addColorStop(0,"rgba(179,164,255,.85)");rg.addColorStop(1,"rgba(90,80,168,0)");
+ ctx.fillStyle=rg;ctx.beginPath();ctx.arc(570,210,330,0,Math.PI*2);ctx.fill();
+ ctx.strokeStyle="rgba(255,255,255,.12)";ctx.lineWidth=2;ctx.beginPath();ctx.arc(400,400,250,0,Math.PI*2);ctx.stroke();
+ ctx.strokeStyle="rgba(255,255,255,.1)";ctx.beginPath();ctx.arc(400,400,205,0,Math.PI*2);ctx.stroke();
+ ctx.strokeStyle="rgba(255,255,255,.07)";ctx.beginPath();ctx.moveTo(0,600);ctx.lineTo(800,180);ctx.moveTo(0,690);ctx.lineTo(800,270);ctx.stroke();
+ ctx.textAlign="center";
+ ctx.fillStyle="#fff";ctx.font="900 100px Arial, sans-serif";ctx.letterSpacing="-8px";ctx.fillText("NOI$E",400,370);
+ ctx.fillStyle="#d2cfff";ctx.font="400 25px Arial, sans-serif";ctx.letterSpacing="9px";ctx.fillText("ЮРА БЫЛ В СЕТИ",400,445);
+ ctx.fillStyle="rgba(255,255,255,.5)";ctx.font="400 18px Arial, sans-serif";ctx.letterSpacing="6px";ctx.fillText("ALBUM ARTWORK",400,730);
+ try{return c.toDataURL("image/png")}catch(e){return ""}
+}
+function placeholderArtwork(){
+ if(placeholderArtCache)return placeholderArtCache;
+ const out=[];
+ /* Largest first: WebKit (bug 265824) only uses the first artwork entry, so 512 must lead — iOS 17.1+ and 18
+    scale it down cleanly for the small player, while 96-first would stay pixelated in the expanded view. */
+ for(const s of [512,256,96]){
+  const src=drawPlaceholderArt(s);
+  if(src)out.push({src,sizes:s+"x"+s,type:"image/png"});
+ }
+ placeholderArtCache=out;return out;
+}
+function coverArtwork(url){
+ if(!url)return [];
+ if(url===PLACEHOLDER||/^data:image\//i.test(url))return placeholderArtwork();
+ const u=String(url);
+ if(/=w\d+(?:-h\d+)?$/.test(u)){
+  /* Google-hosted covers: =wN returns a real N×N JPEG up to 512 (bigger sizes come back as heavy PNGs). */
+  return [512,384,256,192,128,96].map(s=>({src:coverFor(u,s),sizes:s+"x"+s,type:"image/jpeg"}));
+ }
+ return [{src:u}];
+}
+function mediaArtwork(track,album){
+ const src=track?.cover&&track.cover!==PLACEHOLDER?track.cover:(album?.cover&&album.cover!==PLACEHOLDER?album.cover:PLACEHOLDER);
+ return coverArtwork(src);
+}
 function updateMediaMetadata(track,album){
  if(!("mediaSession" in navigator)||typeof MediaMetadata==="undefined")return;
  try{
-  const art=[];
-  const add=u=>{if(u&&/^(https?:|data:image\/)/i.test(u)&&!art.some(a=>a.src===u))art.push({src:u,sizes:u.startsWith("data:")?"any":"512x512"})};
-  if(track)add(track.cover);
-  if(album)add(album.cover);
   navigator.mediaSession.metadata=new MediaMetadata({
    title:track?.title||album?.title||"NOI$E",
    artist:album?.performer||ARTIST,
    album:album?.title||"NOI$E",
-   artwork:art
+   artwork:mediaArtwork(track,album)
   });
  }catch(e){}
 }
 let lastPosAt=0;
+function clearPositionState(){
+ if(!("mediaSession" in navigator))return;
+ const ms=navigator.mediaSession;
+ if(!ms||typeof ms.setPositionState!=="function")return;
+ try{ms.setPositionState()}catch(e){}
+}
 function updatePositionState(force){
  if(!("mediaSession" in navigator))return;
  const ms=navigator.mediaSession;
@@ -1776,20 +2035,26 @@ function updatePositionState(force){
  if(!Number.isFinite(d)||d<=0)return;
  try{ms.setPositionState({duration:d,playbackRate:audio.playbackRate||1,position:Math.min(Math.max(0,audio.currentTime||0),Math.max(0,d-.05))})}catch(e){}
 }
-function initMediaSession(){
+function registerMediaSessionHandlers(){
  if(!("mediaSession" in navigator))return;
  const ms=navigator.mediaSession;
  const set=(action,fn)=>{try{ms.setActionHandler(action,fn)}catch(e){}};
  set("play",()=>{if(!isPlaying)play()});
  set("pause",()=>{if(isPlaying)pause()});
- set("previoustrack",()=>restartOrStep(-1,true));
- set("nexttrack",()=>restartOrStep(1,true));
+ set("previoustrack",()=>restartOrStep(-1));
+ set("nexttrack",()=>stepTrack(1));
  set("seekto",d=>{if(d&&Number.isFinite(d.seekTime))seekTo(d.seekTime,!!d.fastSeek)});
- set("seekbackward",d=>seekBy(-((d&&d.seekOffset)||10)));
- set("seekforward",d=>seekBy((d&&d.seekOffset)||10));
  set("stop",()=>{pause();seekTo(0)});
+ if(IS_IOS){
+  /* iOS ignores handlers registered before the element becomes Now Playing (we re-register on every play/playing),
+     and any seek handler makes it show ±10 s buttons instead of previous/next. Keep those cleared. */
+  set("seekbackward",null);set("seekforward",null);
+ }else{
+  set("seekbackward",d=>seekBy(-((d&&d.seekOffset)||10)));
+  set("seekforward",d=>seekBy((d&&d.seekOffset)||10));
+ }
 }
-function isTextTarget(t){return !!(t&&t.closest&&t.closest('input,textarea,select,[contenteditable=""],[contenteditable="true"]'))}
+function initMediaSession(){registerMediaSessionHandlers()}
 function isTextEntry(t){return !!(t&&t.closest&&t.closest('textarea,select,[contenteditable=""],[contenteditable="true"],input:not([type="range"])'))}
 function isNativeKeyTarget(t){return !!(t&&t.closest&&t.closest('input,textarea,select,button,a,[contenteditable=""],[contenteditable="true"],[role="button"]'))}
 document.addEventListener("keydown",e=>{
@@ -1808,7 +2073,9 @@ document.addEventListener("keydown",e=>{
  if(e.code==="KeyM"||e.key==="m"||e.key==="M"||e.key==="ь"||e.key==="Ь"){
   if(typing||e.repeat)return;e.preventDefault();toggleMute();return;
  }
- if(isTextTarget(e.target))return;
+ if(isTextEntry(e.target))return; /* range sliders keep the volume/seek hotkeys working while focused */
+ if(e.code==="Equal"||e.code==="NumpadAdd"||e.key==="+"||e.key==="="){e.preventDefault();if(!e.repeat)nudgeVolume(.05);return}
+ if(e.code==="Minus"||e.code==="NumpadSubtract"||e.key==="-"||e.key==="_"){e.preventDefault();if(!e.repeat)nudgeVolume(-.05);return}
  if(isNativeKeyTarget(e.target))return;
  if(e.code==="Space"||e.key===" "){
   e.preventDefault();if(!e.repeat)togglePlay();return;
@@ -1816,7 +2083,7 @@ document.addEventListener("keydown",e=>{
  if(e.code==="ArrowLeft"||e.code==="ArrowRight"){
   const dir=e.code==="ArrowRight"?1:-1;
   e.preventDefault();
-  if(e.shiftKey){if(!e.repeat)restartOrStep(dir,true)}
+  if(e.shiftKey){if(!e.repeat)restartOrStep(dir)}
   else if(seekBy(dir*5)&&!e.repeat)notify(dir>0?"+5 секунд":"−5 секунд");
   return;
  }
@@ -1827,6 +2094,13 @@ function renderAlbum(){
  const album=currentAlbum();$("#albumTitle").textContent=album.title;$("#performer").textContent=album.performer;
  $("#trackCount").textContent=`${album.tracks.length} треков`;$("#listCount").textContent=`${album.tracks.length} композиций`;
  $("#albumArtwork").src=lowPower?coverFor(album.cover,400):album.cover;$("#albumArtwork").onerror=()=>{$("#albumArtwork").src=PLACEHOLDER};
+ if(loadedAlbumIndex<0){
+  /* Nothing is loaded yet: the mini player, sheet and lock-screen preview follow the album being browsed. */
+  $("#npArtist").textContent=album.performer;
+  $("#npCover").innerHTML=`<img src="${artFor(album.cover)}" alt="" decoding="async">`;
+  updateMediaMetadata(null,album);syncSheet();
+ }
+ syncPlayAlbumButton();
  $("#albumCover").classList.toggle("playing",isPlaying&&loadedAlbumIndex===albumIndex);
  document.querySelectorAll(".album-tab").forEach((b,i)=>{b.setAttribute("aria-selected",String(i===albumIndex));b.classList.toggle("active",i===albumIndex)});
  syncAlbumPill(true);
@@ -1848,17 +2122,39 @@ function renderAlbum(){
  renderAccent();
  if(fsOpen)syncFs();
 }
+function syncPlayAlbumButton(){
+ const btn=$("#playAlbum");if(!btn)return;
+ const loading=!!pendingLoad;
+ const same=loadedAlbumIndex===albumIndex&&currentIndex>=0;
+ const playing=!loading&&same&&isPlaying,resume=!loading&&same&&!isPlaying;
+ const icon=$("#playAlbumIcon");if(icon)icon.innerHTML=loading?ICON_LOADING:playing?ICON_PAUSE:ICON_PLAY;
+ const label=$("#playAlbumLabel");if(label)label.textContent=loading?"Загрузка…":playing?"Пауза":resume?"Продолжить":"Слушать альбом";
+ btn.setAttribute("aria-label",loading?"Загрузка трека":playing?"Пауза":resume?"Продолжить альбом":"Слушать альбом");
+}
+function syncTransportButtons(){
+ const loading=!!pendingLoad;
+ const markup=loading?ICON_LOADING:isPlaying?ICON_PAUSE:ICON_PLAY;
+ const label=loading?"Загрузка":isPlaying?"Пауза":"Воспроизвести";
+ $("#playIcon").innerHTML=markup;if(npPlayIconEl)npPlayIconEl.innerHTML=markup;if(fsPlayIconEl)fsPlayIconEl.innerHTML=markup;
+ $("#playBtn").setAttribute("aria-label",label);
+ if($("#npPlay"))$("#npPlay").setAttribute("aria-label",label);
+ if($("#fsPlay"))$("#fsPlay").setAttribute("aria-label",label);
+ syncPlayAlbumButton();
+}
+function setPendingLoad(next){
+ const had=!!pendingLoad;pendingLoad=next||null;
+ if(had===!!pendingLoad)return;
+ document.body.classList.toggle("track-loading",!!pendingLoad);
+ syncTransportButtons();
+}
 function setPlayingUI(){
  const wasPlaying=document.body.classList.contains("playing");
- const markup=isPlaying?ICON_PAUSE:ICON_PLAY;
- $("#playIcon").innerHTML=markup;if(npPlayIconEl)npPlayIconEl.innerHTML=markup;if(fsPlayIconEl)fsPlayIconEl.innerHTML=markup;
- $("#playBtn").setAttribute("aria-label",isPlaying?"Пауза":"Воспроизвести");
- if($("#npPlay"))$("#npPlay").setAttribute("aria-label",isPlaying?"Пауза":"Воспроизвести");
- if($("#fsPlay"))$("#fsPlay").setAttribute("aria-label",isPlaying?"Пауза":"Воспроизвести");
+ syncTransportButtons();
  document.body.classList.toggle("playing",isPlaying);
  $("#albumCover").classList.toggle("playing",isPlaying&&loadedAlbumIndex===albumIndex);
  if(wasPlaying!==isPlaying){window.iosMotion?.popPlayIcon?.();if(sheetOpen)window.iosMotion?.popIcon?.(npPlayIconEl)}
  renderTrackState();
+ renderAccent();
  try{if("mediaSession" in navigator)navigator.mediaSession.playbackState=isPlaying?"playing":"paused"}catch(e){}
  if(isPlaying)ensureFxLoop();else if(reduceMotion&&fxCtx)drawStaticFx();
  updatePositionState(true);
@@ -1880,11 +2176,61 @@ function syncSrStatus(){
  const t=currentTrack(),a=loadedAlbum();
  el.textContent=t&&a?`Сейчас: ${t.title} — ${a.performer}`:"";
 }
+function artFor(url){return lowPower?coverFor(url,600):url}
 function setNowPlaying(track,album){
- const artSrc=lowPower?coverFor(track.cover||PLACEHOLDER,600):(track.cover||PLACEHOLDER);
+ const artSrc=artFor(track.cover||PLACEHOLDER);
+ clearPositionState();
  $("#npTitle").textContent=track.title;$("#npArtist").textContent=album.performer;$("#npCover").innerHTML=`<img src="${artSrc}" alt="" decoding="async">`;
  window.iosMotion?.replay($("#npCover"),"pop");window.iosMotion?.replay($(".np-meta"),"pop");
  syncSrStatus();updateMediaMetadata(track,album);syncSheet();syncFs();
+}
+function commitTrackSource(el,src,ctx){
+ const {prev,opts,gen}=ctx;
+ if(gen!==trackGen||!el)return;
+ if(ctx.blob)iosBlobActiveSrc=ctx.origSrc||"";
+ cancelUnlock(el);
+ if(pendingLoad)setPendingLoad(null); /* a newer selection supersedes any in-flight relay of an older one */
+ adoptDeck(el);
+ pendingSrc=ctx.origSrc||src;
+ if(ctx.canCross){
+  /* Start the incoming deck silent; the equal-power fade runs once it is actually playing. */
+  deckFade.set(el,0);applyDeckGain(el);
+  const ms=Math.max(260,Math.min(XFADE_MS,Number(opts.fadeMs)||XFADE_MS));
+  xfadeInEl=el;xfadeOutEl=prev;xfadeMs=ms;
+ }else{
+  stopOtherDecks(el);
+  deckFade.set(el,1);applyDeckGain(el);
+ }
+ el.src=src;el.load();
+ if(ctx.blob)scheduleIosPrefetch(ctx.origSrc);
+ if(wantPlay)play();else setPlayingUI();
+ syncProgress();renderTrackState();renderAccent();syncFs();
+}
+function startIosPlan(src,plan,ctx){
+ const {gen,canCross,prev}=ctx;
+ if(gen!==trackGen)return;
+ const avoid=canCross?prev:undefined;
+ if(plan.kind==="cors"){
+  commitTrackSource(pickCorsDeck(avoid),src,ctx);
+ }else if(plan.kind==="plain"){
+  commitTrackSource(pickPlainDeck(avoid),src,ctx);
+ }else{
+  /* Relay download: the previous track keeps playing (and the progress/position state stays frozen) until the
+     incoming deck has its Blob, then the hand-over — crossfade included — runs as usual. */
+  pendingSrc=src;
+  setPendingLoad({gen,src});
+  renderTrackState();renderAccent();syncFs();
+  fetchIosBlob(src).then(url=>{
+   if(gen!==trackGen)return;
+   const el=pickCorsDeck(avoid);
+   if(!el)throw new Error("no cors deck");
+   commitTrackSource(el,url,Object.assign({},ctx,{origSrc:src,blob:true}));
+  }).catch(()=>{
+   if(gen!==trackGen)return;
+   /* Relay unavailable: fall back to the plain deck (plays, though iOS won't apply JS volume there). */
+   commitTrackSource(pickPlainDeck(avoid),src,Object.assign({},ctx,{canCross:false,origSrc:src}));
+  });
+ }
 }
 function selectTrack(i,autoplay=true,targetAlbum=albumIndex,opts={}){
  const album=ALBUMS[targetAlbum];const track=album?.tracks[i];if(!track)return;
@@ -1892,9 +2238,11 @@ function selectTrack(i,autoplay=true,targetAlbum=albumIndex,opts={}){
  const prev=audio;
  const wasPlaying=isPlaying&&prev&&!prev.paused&&!prev.ended&&!!prev.src;
  const canCross=!!opts.crossfade&&autoplay&&wasPlaying&&!!track.src;
+ const gen=++trackGen;
  loadedAlbumIndex=targetAlbum;currentIndex=i;
  setNowPlaying(track,album);
  if(!track.src){
+  setPendingLoad(null);
   wantPlay=false;playSeq++;xfadeInEl=null;xfadeOutEl=null;settleFades();
   for(const d of [plainAudio,plainAlt,corsAudio,corsAlt])if(d)stopDeckForce(d);
   pendingSrc="";resumeAt=0;isPlaying=false;
@@ -1902,21 +2250,22 @@ function selectTrack(i,autoplay=true,targetAlbum=albumIndex,opts={}){
   setPlayingUI();renderAccent();notify("Аудиоссылка для этого трека пока не добавлена");return;
  }
  if(!canCross){settleFades();xfadeInEl=null;xfadeOutEl=null}
- const el=chooseAudioFor(track.src,canCross?prev:undefined);
- resumeAt=0;pendingSrc=track.src;
- if(canCross){
-  /* Start the incoming deck silent; the equal-power fade runs once it is actually playing. */
-  deckFade.set(el,0);applyDeckGain(el);
-  const ms=Math.max(260,Math.min(XFADE_MS,Number(opts.fadeMs)||XFADE_MS));
-  xfadeInEl=el;xfadeOutEl=prev;xfadeMs=ms;
-  el.src=track.src;el.load();
- }else{
-  stopOtherDecks(el);
-  deckFade.set(el,1);applyDeckGain(el);
-  el.src=track.src;el.load();
+ resumeAt=0;
+ const ctx={canCross,prev,opts,gen};
+ if(autoplay)wantPlay=true;
+ if(IS_IOS&&autoplay&&inGestureWindow())primeIosAudio();
+ if(!IS_IOS){
+  commitTrackSource(chooseAudioFor(track.src,canCross?prev:undefined),track.src,ctx);
+  return;
  }
- syncProgress();renderTrackState();renderAccent();syncFs();
- if(autoplay)play();
+ let plan=null;
+ try{plan=iosSourcePlan(track.src,true)}catch(e){plan=null}
+ if(plan){startIosPlan(track.src,plan,ctx);return}
+ /* The host hasn't been probed yet: show the loading state while the probe resolves (it is cached per host). */
+ pendingSrc=track.src;
+ setPendingLoad({gen,src:track.src});
+ renderTrackState();renderAccent();syncFs();
+ iosSourcePlan(track.src,false).then(p=>{if(gen===trackGen)startIosPlan(track.src,p||{kind:"plain"},ctx)},()=>{if(gen===trackGen)startIosPlan(track.src,{kind:"plain"},ctx)});
 }
 async function play(){
  if(loadedAlbumIndex<0||currentIndex<0||!currentTrack()){
@@ -1925,8 +2274,9 @@ async function play(){
   selectTrack(first,false,albumIndex);
  }
  if(!currentTrack()?.src){notify("Сначала добавь аудиоссылку для этого трека");return}
- wantPlay=true;
- if(audioCors&&audioCtx&&audioCtx.state==="suspended"){try{const p=audioCtx.resume();p&&p.catch&&p.catch(()=>{})}catch(e){}}
+ wantPlay=true;armAudioSession();resumeAudioCtx();
+ if(IS_IOS&&inGestureWindow())primeIosAudio();
+ if(pendingLoad)return; /* the pending track will call play() itself once its source is ready */
  const seq=++playSeq,el=audio;
  if(xfadeInEl!==el&&!fades.has(el)&&(deckFade.get(el)??1)<1)fadeDeck(el,1,260,null,"in");
  try{
@@ -1948,29 +2298,32 @@ function pause(){
  isPlaying=false;setPlayingUI();
 }
 function togglePlay(){isPlaying?pause():play()}
-function stepTrack(dir,targetAlbum=albumIndex,opts={}){
+/* Transport always follows the album that owns the loaded track; the browsed album is only used while nothing is loaded. */
+function transportAlbumIndex(){return loadedAlbumIndex>=0?loadedAlbumIndex:albumIndex}
+function stepTrack(dir,targetAlbum=transportAlbumIndex(),opts={}){
  const album=ALBUMS[targetAlbum];if(!album)return;
  const tracks=album.tracks;const base=targetAlbum===loadedAlbumIndex&&currentIndex>=0?currentIndex:(dir>0?-1:0);
  for(let step=1;step<=tracks.length;step++){
   const i=((base+dir*step)%tracks.length+tracks.length)%tracks.length;
   if(tracks[i].src){
-   const cross=opts.crossfade!==undefined?opts.crossfade:isPlaying;
-   selectTrack(i,true,targetAlbum,{crossfade:cross,fadeMs:opts.fadeMs});
+   const autoplay=opts.autoplay!==undefined?opts.autoplay:(isPlaying||loadedAlbumIndex<0);
+   const cross=opts.crossfade!==undefined?opts.crossfade:(autoplay&&isPlaying);
+   selectTrack(i,autoplay,targetAlbum,{crossfade:cross,fadeMs:opts.fadeMs});
    return;
   }
  }
  notify("В альбоме пока нет доступных аудиофайлов");
 }
-function restartOrStep(dir,loadedOnly){
- const onLoaded=loadedAlbumIndex===albumIndex;
- if(dir<0&&loadedAlbumIndex>=0&&onLoaded&&audio.currentTime>3){seekTo(0);return}
- const target=loadedOnly&&loadedAlbumIndex>=0?loadedAlbumIndex:albumIndex;
+function restartOrStep(dir){
+ if(pendingLoad){stepTrack(dir);return}
+ const target=transportAlbumIndex();
+ if(dir<0&&loadedAlbumIndex>=0&&currentIndex>=0&&(audio.currentTime||0)>3){seekTo(0);return}
  stepTrack(dir,target);
 }
 function switchAlbum(i){
  if(i===albumIndex||!ALBUMS[i])return;
  albumIndex=i;
- renderAlbum();
+ renderAlbum();saveAudioPrefs();
 }
 document.querySelectorAll(".album-tab").forEach(b=>b.addEventListener("click",()=>switchAlbum(Number(b.dataset.album))));
 /* ===== Lightweight sliding album pill (phones / no-Liquid-Glass fallback) =====
@@ -2105,9 +2458,13 @@ function initAlbumPill(){
   if(performance.now()<eatUntil){eatUntil=0;e.preventDefault();e.stopPropagation()}
  },true);
  nav.addEventListener("dragstart",e=>e.preventDefault());
+ /* Switch to pill mode first: .album-pill-mode makes the nav the offsetParent (and shows the pill), so measuring
+    before the class would capture body-relative coordinates and leave the pill offset from the active tab. */
+ nav.classList.add("album-pill-mode");
+ pill.classList.add("notrans");
  measure();
  pill.style.transform=restTransform(clamp(albumIndex|0,0,tabs.length-1));
- nav.classList.add("album-pill-mode");
+ requestAnimationFrame(()=>pill.classList.remove("notrans"));
  if(!reduce){
   nav.addEventListener("pointerdown",onDown);
   window.addEventListener("pointermove",onMove,{passive:true});
@@ -2121,15 +2478,14 @@ function initAlbumPill(){
  albumPill={sync};
 }
 $("#playAlbum").addEventListener("click",()=>{
- if(loadedAlbumIndex===albumIndex&&currentIndex>=0&&isPlaying){pause();return}
- if(loadedAlbumIndex===albumIndex&&currentIndex>=0){play();return}
+ if(loadedAlbumIndex===albumIndex&&currentIndex>=0){isPlaying?pause():play();return}
  const first=currentAlbum().tracks.findIndex(t=>t.src);
  if(first<0){notify("В этом альбоме пока нет загруженных аудиофайлов");return}
  selectTrack(first,true,albumIndex);
 });
 $("#playBtn").addEventListener("click",togglePlay);
 $("#nextBtn").addEventListener("click",()=>stepTrack(1));
-$("#prevBtn").addEventListener("click",()=>restartOrStep(-1,false));
+$("#prevBtn").addEventListener("click",()=>restartOrStep(-1));
 
 /* ===== Item 6: 3D tilt + specular glare (fine pointers, motion allowed) ===== */
 function makeTilt(el,maxDeg,scaleMax){
@@ -2363,13 +2719,8 @@ function initFsUi(){
  if($("#fsClose"))$("#fsClose").addEventListener("click",closeFs);
  if($("#fsNative"))$("#fsNative").addEventListener("click",toggleNativeFullscreen);
  if($("#fsPlay"))$("#fsPlay").addEventListener("click",togglePlay);
- if($("#fsPrev"))$("#fsPrev").addEventListener("click",()=>{
-  const album=loadedAlbum();
-  if(!album){restartOrStep(-1,false);return}
-  if((audio.currentTime||0)>3){seekTo(0);return}
-  stepTrack(-1,loadedAlbumIndex);
- });
- if($("#fsNext"))$("#fsNext").addEventListener("click",()=>stepTrack(1,loadedAlbumIndex>=0?loadedAlbumIndex:albumIndex));
+ if($("#fsPrev"))$("#fsPrev").addEventListener("click",()=>restartOrStep(-1));
+ if($("#fsNext"))$("#fsNext").addEventListener("click",()=>stepTrack(1));
  if(fsVolumeEl)fsVolumeEl.addEventListener("input",()=>setVolumeFrom(fsVolumeEl));
  if(fsQueueEl)fsQueueEl.addEventListener("click",e=>{
   const row=e.target&&e.target.closest?e.target.closest(".fs-queue-row"):null;
@@ -2442,18 +2793,26 @@ window.addEventListener("pointerup",()=>{if(seekGuard){seekGuard=null;syncProgre
 window.addEventListener("pointercancel",()=>{if(seekGuard){seekGuard=null;syncProgress()}},{passive:true});
 if(volumeEl)volumeEl.addEventListener("input",()=>setVolumeFrom(volumeEl));
 if(npVolumeEl)npVolumeEl.addEventListener("input",()=>setVolumeFrom(npVolumeEl));
-masterVolume=.75;applyAllDecks();
+loadAudioPrefs();applyAllDecks();armAudioSession();
+/* WebKit can leave AudioContext "interrupted" after calls/Siri or a trip to the background: re-arm it whenever
+   playback is wanted — on return to the page and on every tap/key (trusted events only). On iOS the same
+   gesture unlocks the decks and starts the Web Audio graph, so a track that resolves asynchronously can play. */
+["pointerdown","touchend","keydown","click"].forEach(ev=>window.addEventListener(ev,e=>{
+ if(e&&e.isTrusted===false)return;
+ lastGestureAt=performance.now();
+ if(IS_IOS)primeIosAudio();
+ else if(wantPlay)resumeAudioCtx();
+},{capture:true,passive:true}));
+window.addEventListener("pageshow",()=>{if(wantPlay)resumeAudioCtx()});
+window.addEventListener("focus",()=>{if(wantPlay)resumeAudioCtx()});
 syncCoverA11y();
 if($("#npArt"))$("#npArt").addEventListener("error",()=>{const a=$("#npArt");if(a&&!a.src.startsWith("data:")){sheetArtSrc="";a.src=PLACEHOLDER}});
 sizeFxCanvas();
 refreshFxColors();
 syncVolume();syncProgress();
 renderAlbum();
-{
- const a=currentAlbum();
- $("#npCover").innerHTML=`<img src="${a.cover}" alt="">`;$("#npArtist").textContent=ARTIST;
- updateMediaMetadata(null,a);syncSheet();syncFs();
-}
+/* Pre-render the placeholder lock-screen artwork while the page is idle so the first track without cover art doesn't hitch. */
+try{if("requestIdleCallback" in window)requestIdleCallback(()=>placeholderArtwork(),{timeout:3000});else setTimeout(placeholderArtwork,1500)}catch(e){}
 /* Sliding album pill: phones get it immediately (lg-lite), desktop falls back to it if the CDN fails. */
 initAlbumPill();
 window.addEventListener("load",()=>{if(!albumPill)initAlbumPill()},{once:true});
